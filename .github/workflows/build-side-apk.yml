@@ -1,0 +1,115 @@
+name: Build patched DSH Go side APK
+
+on:
+  push:
+    branches:
+      - fix-build
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DSH_MAVEN_MIRRORS: "0"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Checkout build kit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter 3.47.7
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: stable
+          cache: true
+
+      - name: Fetch upstream source and apply patch
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v2.3.3 https://github.com/ccch1mneyyy/dsh-Go.git src
+          cd src
+          git apply ../fix-remote-replaced.diff
+          git diff --stat
+
+      - name: Install Android toolchain
+        working-directory: src
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep the runner's Java and Flutter caches; install only Android SDK/NDK.
+          sed -i 's/ "emulator" "$SYSTEM_IMAGE"//' tooling/setup-toolchain.sh
+          sed -i 's#https://pub.flutter-io.cn#https://pub.dev#g; s#https://storage.flutter-io.cn#https://storage.googleapis.com#g' tooling/setup-toolchain.sh
+          mkdir -p "$HOME/dev"
+          ln -sfn "$JAVA_HOME" "$HOME/dev/jdk-17"
+          ln -sfn "$(dirname "$(dirname "$(command -v flutter)")")" "$HOME/dev/flutter"
+          bash tooling/setup-toolchain.sh
+
+      - name: Install Gradle and generate wrapper
+        working-directory: src
+        shell: bash
+        run: |
+          set -euo pipefail
+          source tooling/env.sh
+          curl -fsSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-9.3.1-bin.zip
+          unzip -q /tmp/gradle.zip -d "$HOME/dev"
+          export PATH="$HOME/dev/gradle-9.3.1/bin:$PATH"
+          FLUTTER_ROOT="$(dirname "$(dirname "$(command -v flutter)")")"
+          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > app/android/local.properties
+          (cd app/android && gradle wrapper --gradle-version 9.3.1)
+          sed -i 's#mirrors.cloud.tencent.com/gradle/#services.gradle.org/distributions/#g' app/android/gradle/wrapper/gradle-wrapper.properties
+          echo "$HOME/dev/gradle-9.3.1/bin" >> "$GITHUB_PATH"
+
+      - name: Reuse official runtime assets
+        working-directory: src
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fL -o /tmp/dsh-go-2.3.3-arm64.apk https://github.com/ccch1mneyyy/dsh-Go/releases/download/v2.3.3/dsh-go-2.3.3-arm64.apk
+          echo "247c73755d1a64f140fee799ac086170dee08ac05acbdc6b3dfd4bf190bf97fd  /tmp/dsh-go-2.3.3-arm64.apk" | sha256sum -c -
+          python3 ../extract-runtime-from-apk.py /tmp/dsh-go-2.3.3-arm64.apk
+          python3 -I tooling/check_runtime_bundle.py arm64
+
+      - name: Run replacement recovery test
+        working-directory: src
+        shell: bash
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          source tooling/env.sh
+          cd app
+          flutter pub get
+          flutter test test/remote/relay_backend_test.dart
+
+      - name: Build side APK
+        working-directory: src
+        shell: bash
+        run: |
+          set -euo pipefail
+          source tooling/env.sh
+          bash tooling/build-apk.sh --side --no-companion --build-name 2.3.3-fix --keep-daemon
+
+      - name: Record APK checksum
+        working-directory: src
+        shell: bash
+        run: |
+          sha256sum app/build/app/outputs/flutter-apk/app-arm64-release.apk | tee /tmp/apk.sha256
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-go-2.3.3-fix-test-arm64
+          path: src/app/build/app/outputs/flutter-apk/app-arm64-release.apk
+          if-no-files-found: error
+          compression-level: 1

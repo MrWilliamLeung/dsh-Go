@@ -1,0 +1,203 @@
+diff --git a/app/lib/remote/relay/relay_backend.dart b/app/lib/remote/relay/relay_backend.dart
+index cbd76eb..cb278b2 100644
+--- a/app/lib/remote/relay/relay_backend.dart
++++ b/app/lib/remote/relay/relay_backend.dart
+@@ -255,6 +255,7 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
+   final _statuses = StreamController<HostLinkStatus>.broadcast(sync: true);
+   final _clients = StreamController<DshClient>.broadcast();
+   final _delay = InterruptibleDelay();
++  Timer? _takeoverTimer;
+   StreamSubscription<void>? _kickSub;
+   HostLinkStatus _status = HostLinkStatus.idle;
+   DshClient? _client;
+@@ -291,6 +292,7 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
+     if (_closed) return Future.error(StateError('link closed'));
+     final client = currentClient;
+     if (client != null) return Future.value(client);
++    _cancelTakeover();
+     return _opening ??= _run().whenComplete(() => _opening = null);
+   }
+ 
+@@ -305,7 +307,11 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
+       } catch (e) {
+         last = HostLinkError(HostLinkErrorKind.other, appL10n.commonConnectionFailed, detail: '$e', retryable: true);
+       }
+-      if (_closed || !last.retryable || _backoff.exhausted) break;
++      // A replaced connection is terminal for the remote client (another
++      // connection owns it), but the HostLink can take it back with a fresh
++      // connection. This is the same action as the person tapping 重新连接.
++      final takeover = last.diagnosticCode == HostLinkDiagnosticCode.remoteConnectionReplaced;
++      if (_closed || (!last.retryable && !takeover) || _backoff.exhausted) break;
+       final delay = _backoff.next();
+       _emit(
+         HostLinkStatus(
+@@ -363,6 +369,8 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
+       throw StateError('link closed');
+     }
+     _client = client;
++    _cancelTakeover();
++    _backoff.reset();
+     // Ready may have been followed by a loss before this continuation ran.
+     if (latestState case (final state, final error)
+         when state == RelayConnectionState.reconnecting ||
+@@ -388,7 +396,11 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
+       case RelayConnectionState.handshaking:
+         if (!opened) _emit(_status.withStep(HostLinkStep.login));
+       case RelayConnectionState.connected:
+-        if (opened) _emit(_connected(_client!));
++        if (opened) {
++          _cancelTakeover();
++          _backoff.reset();
++          _emit(_connected(_client!));
++        }
+       case RelayConnectionState.reconnecting:
+         if (opened) {
+           _reconnects++;
+@@ -396,14 +408,29 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
+         }
+       case RelayConnectionState.failed:
+         if (opened) {
+-          _emit(
+-            HostLinkStatus(
+-              HostLinkPhase.failed,
+-              error: error ?? HostLinkError(HostLinkErrorKind.other, appL10n.remoteConnectionStopped),
+-            ),
+-          );
++          final failure = error ?? HostLinkError(HostLinkErrorKind.other, appL10n.remoteConnectionStopped);
++          if (_canTakeOver(failure)) {
++            final delay = _backoff.next();
++            _emit(
++              HostLinkStatus(
++                HostLinkPhase.reconnecting,
++                attempt: _backoff.attempt,
++                error: failure,
++                nextRetryAt: DateTime.now().add(delay),
++              ),
++            );
++            _takeoverTimer?.cancel();
++            _takeoverTimer = Timer(delay, () {
++              _takeoverTimer = null;
++              if (!_closed && _status.phase == HostLinkPhase.reconnecting) retry();
++            });
++          } else {
++            _cancelTakeover();
++            _emit(HostLinkStatus(HostLinkPhase.failed, error: failure));
++          }
+         }
+       case RelayConnectionState.disconnected:
++        _cancelTakeover();
+         _client = null;
+         _emit(HostLinkStatus.idle);
+     }
+@@ -412,6 +439,16 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
+ 
+   int _reconnects = 0;
+ 
++  bool _canTakeOver(HostLinkError error) =>
++      !_closed &&
++      error.diagnosticCode == HostLinkDiagnosticCode.remoteConnectionReplaced &&
++      !_backoff.exhausted;
++
++  void _cancelTakeover() {
++    _takeoverTimer?.cancel();
++    _takeoverTimer = null;
++  }
++
+   HostLinkStatus _connected(DshClient client) {
+     final network = backend is RelayNetworkBackend ? (backend as RelayNetworkBackend).networkOf(client) : null;
+     return HostLinkStatus(
+@@ -448,6 +485,7 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
+   @override
+   void kick() {
+     if (_closed) return;
++    _cancelTakeover();
+     if (_status.phase == HostLinkPhase.connected) {
+       // The tunnel's health check would notice a dead network only later.
+       final client = _client;
+@@ -473,6 +511,7 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
+   /// fresh connect publishes a new client through [clients].
+   @override
+   void retry() {
++    _cancelTakeover();
+     if (_status.phase == HostLinkPhase.reconnecting) {
+       kick();
+       return;
+@@ -490,6 +529,7 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
+   Future<void> close() async {
+     if (_closed) return;
+     _closed = true;
++    _cancelTakeover();
+     _delay.cancel();
+     await _kickSub?.cancel();
+     final client = _client;
+diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
+index d602295..3951359 100644
+--- a/app/lib/ui/chat/chat_screen.dart
++++ b/app/lib/ui/chat/chat_screen.dart
+@@ -23,6 +23,7 @@ import '../../feel/feel.dart';
+ import '../../l10n/l10n.dart';
+ import '../../remote/computer/computer_link.dart' show ComputerLink;
+ import '../../remote/computer/unified_computer_link.dart' show UnifiedComputerLink;
++import '../../remote/link_status.dart';
+ import '../../notify/chat_alerts.dart' show AlertKind, approvalText, questionText;
+ import '../../runtime/local_footprint.dart' show RuntimeMissing;
+ import '../../runtime/runtime_bridge.dart' show RuntimePhase;
+@@ -2069,6 +2070,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+     final remoteStatus = local ? null : watchHostStatus(ref, host, showRelayPath: true);
+     // The link and the conversation recover separately, even on the same client.
+     final linkReady = remoteStatus?.tone == StatusTone.ok;
++    final hostLink = local ? null : ref.watch(hostLinkStatusProvider(host)).value;
++    final hostFailed = hostLink?.phase == HostLinkPhase.failed;
++    final hostBusy = hostLink?.phase == HostLinkPhase.connecting || hostLink?.phase == HostLinkPhase.reconnecting;
+     // The live region reads out what is waiting, or how the turn ended.
+     final spoken = approval != null
+         ? approvalText(approval)
+@@ -2410,7 +2414,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+                       duration: AppMotion.of(context, AppMotion.standard),
+                       curve: AppMotion.std,
+                       alignment: Alignment.bottomCenter,
+-                      child: connected && sessionId != null && !(chat?.controlReady ?? true)
++                      child: hostFailed
++                          ? Padding(
++                              padding: const EdgeInsets.only(bottom: 8),
++                              child: ErrorBanner(
++                                maxLines: null,
++                                message: hostLink?.error?.message ?? l10n.commonConnectionFailed,
++                                action: (label: l10n.remoteReconnect, onPressed: _reconnect),
++                              ),
++                            )
++                          : connected && sessionId != null && !hostBusy && !(chat?.controlReady ?? true)
+                           ? Padding(
+                               padding: const EdgeInsets.only(bottom: 8),
+                               child: ErrorBanner(
+diff --git a/app/test/remote/relay_backend_test.dart b/app/test/remote/relay_backend_test.dart
+index 2f3b265..6684640 100644
+--- a/app/test/remote/relay_backend_test.dart
++++ b/app/test/remote/relay_backend_test.dart
+@@ -171,6 +171,26 @@ void main() {
+       expect(published, isEmpty);
+     });
+ 
++    test('a replaced link takes the connection back without a tap', () async {
++      final first = await link.open();
++      relay.onState!(
++        RelayConnectionState.failed,
++        const HostLinkError(
++          HostLinkErrorKind.other,
++          'used on another device',
++          diagnosticCode: HostLinkDiagnosticCode.remoteConnectionReplaced,
++        ),
++      );
++      expect(link.status.phase, HostLinkPhase.reconnecting);
++      final deadline = DateTime.now().add(const Duration(seconds: 2));
++      while (relay.reconnected.isEmpty && DateTime.now().isBefore(deadline)) {
++        await Future<void>.delayed(const Duration(milliseconds: 5));
++      }
++      expect(relay.reconnected, [first], reason: 'carrier.reconnect() without a tap');
++      relay.onState!(RelayConnectionState.connected, null);
++      expect(link.status.isConnected, isTrue);
++    });
++
+     test('kick skips a new attempt backoff after closing the previous client', () async {
+       final first = await link.open();
+       relay.onState!(
