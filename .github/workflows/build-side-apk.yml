@@ -11,6 +11,7 @@ permissions:
 
 env:
   DSH_MAVEN_MIRRORS: "0"
+  DSH_TEST_FONT_DIR: /usr/share/fonts/opentype/noto
 
 jobs:
   build:
@@ -55,6 +56,13 @@ jobs:
           ln -sfn "$JAVA_HOME" "$HOME/dev/jdk-17"
           ln -sfn "$(dirname "$(dirname "$(command -v flutter)")")" "$HOME/dev/flutter"
           bash tooling/setup-toolchain.sh
+          source tooling/env.sh
+          NDK_DIR="$ANDROID_HOME/ndk/28.2.13676358"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-<unset>}"
+          ls "$ANDROID_HOME/ndk" || true
+          grep -i 'Pkg.Revision' "$NDK_DIR/source.properties" || true
+          echo "export ANDROID_NDK_HOME=\"$NDK_DIR\"" >> tooling/env.sh
 
       - name: Install Gradle and generate wrapper
         working-directory: src
@@ -80,6 +88,11 @@ jobs:
           echo "247c73755d1a64f140fee799ac086170dee08ac05acbdc6b3dfd4bf190bf97fd  /tmp/dsh-go-2.3.3-arm64.apk" | sha256sum -c -
           python3 ../extract-runtime-from-apk.py /tmp/dsh-go-2.3.3-arm64.apk
           python3 -I tooling/check_runtime_bundle.py arm64
+
+      - name: Install test fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-noto-cjk fonts-noto-cjk-extra
 
       - name: Run replacement recovery test
         working-directory: src
